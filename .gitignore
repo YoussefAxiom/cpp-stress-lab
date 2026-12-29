@@ -1,5 +1,5 @@
-build/
+/build/
 *.o
 *.out
-stresslab
-test_core
+/stresslab
+/test_core
