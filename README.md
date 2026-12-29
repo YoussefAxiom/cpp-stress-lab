@@ -82,6 +82,8 @@ actual (fast):    20
 time: brute 1ms wall / 0ms cpu, fast 1ms wall / 0ms cpu
 ```
 
+The `200 tests` on the first line is stresslab's own count of generated cases for that run, set by `--iters 200`; it is not this repository's unit tests. Those are in the Tests section below, and CI runs them on every push.
+
 The random case was 29 bytes; the shrunken case is three numbers, and you can see the bug in it without opening a debugger.
 
 The Kadane bug is caught immediately by the fixed edge cases (the single negative number case is test 1), and shrinking correctly reports that nothing smaller exists:
@@ -182,11 +184,13 @@ expected (brute): 19
 actual (fast):    20
 ```
 
+رقم `200` في أول سطر هو عدد الحالات اللي الأداة ولّدتها في التشغيل ده (`--iters 200`)، مش عدد اختبارات الريبو. اختبارات الريبو نفسها في قسم الاختبارات تحت، والـCI بيشغّلها على كل push.
+
 الحالة العشوائية كانت ٢٩ بايت، والتصغير وصلها لثلاث أرقام الغلطة باينة فيها على طول.
 
 ولو مفيش حالة أصغر، الأداة بتقول "no smaller case found" — مش بتدّعي إن الحالة مثالية.
 
-**المشروع مبني بـ:** C++17، CMake، اختبارات وحدة (126 تأكيد) وCI على GitHub Actions، من غير أي مكتبات خارجية.
+**المشروع مبني بـ:** C++17، CMake، اختبارات وحدة (157 تأكيد) وCI على GitHub Actions، من غير أي مكتبات خارجية.
 
 ## License
 
