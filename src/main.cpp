@@ -8,6 +8,9 @@
 
 #include "stresslab/common.hpp"
 
+#include <unistd.h>
+
+#include <cerrno>
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
@@ -39,12 +42,14 @@ void usage() {
       "  --max-val N         largest value in generated data (default 10)\n"
       "  --alphabet STR      characters for the string generator (default ab)\n"
       "  --no-shrink         report the raw failing input without shrinking\n"
+      "  --max-shrink-tries N  attempt budget for shrinking (default 2000)\n"
       "  --save PATH         write the final failing input to PATH\n"
       "  --report-json PATH  write a machine-readable result to PATH\n"
       "  --quiet             only print the verdict line\n"
       "  -h, --help          this text\n"
       "\n"
-      "Exit codes: 0 all tests passed, 1 a counterexample was found, 2 usage error.\n";
+      "Exit codes: 0 all tests passed, 1 a counterexample was found, 2 usage error,\n"
+      "            3 environment error (a program could not be run at all).\n";
 }
 
 bool needs_value(const std::string& flag) {
@@ -52,7 +57,7 @@ bool needs_value(const std::string& flag) {
          flag == "--timeout-ms" || flag == "--seed" || flag == "--gen" ||
          flag == "--max-n" || flag == "--max-m" || flag == "--min-val" ||
          flag == "--max-val" || flag == "--alphabet" || flag == "--save" ||
-         flag == "--report-json";
+         flag == "--report-json" || flag == "--max-shrink-tries";
 }
 
 std::string json_escape(const std::string& s) {
@@ -87,6 +92,7 @@ int main(int argc, char** argv) {
   unsigned long long seed = 1;
   bool shrink = true;
   bool quiet = false;
+  int max_shrink_tries = 2000;
   std::string save_path;
   std::string json_path;
   GeneratorConfig gen;
@@ -117,6 +123,7 @@ int main(int argc, char** argv) {
       else if (flag == "--min-val") gen.min_val = std::stol(value);
       else if (flag == "--max-val") gen.max_val = std::stol(value);
       else if (flag == "--alphabet") gen.alphabet = value;
+      else if (flag == "--max-shrink-tries") max_shrink_tries = std::stoi(value);
       else if (flag == "--save") save_path = value;
       else if (flag == "--report-json") json_path = value;
     } catch (const std::exception&) {
@@ -134,6 +141,24 @@ int main(int argc, char** argv) {
     std::cerr << "--iters and --timeout-ms must be positive\n";
     return 2;
   }
+  if (max_shrink_tries <= 0) {
+    std::cerr << "--max-shrink-tries must be positive\n";
+    return 2;
+  }
+  if (seed == 0) {
+    std::cerr << "--seed must be 1 or greater (0 would make every run identical to the default)\n";
+    return 2;
+  }
+  // Environment problems are not counterexamples: check both programs up front
+  // so a missing binary or a typo in a path exits 3 before any test runs.
+  for (const ProgramSpec* spec : {&brute, &fast}) {
+    if (access(spec->path.c_str(), X_OK) != 0) {
+      std::cerr << "environment error: cannot execute " << spec->path << " ("
+                << std::strerror(errno) << ")\n";
+      std::cerr << "check the path and that the file is executable; nothing was tested\n";
+      return 3;
+    }
+  }
   if (gen.kind != "array" && gen.kind != "array2d" && gen.kind != "string") {
     std::cerr << "unknown generator: " << gen.kind << "\n";
     return 2;
@@ -148,23 +173,37 @@ int main(int argc, char** argv) {
   unsigned long long state = seed ? seed : 1;
   const int report_every = iters >= 10 ? iters / 10 : 1;
 
+  const int edges = edge_case_count(gen);
   for (int i = 1; i <= iters; ++i) {
-    const std::string input = generate_input(gen, &state);
+    // Edge cases first (deterministic), then random cases from the seeded generator.
+    const std::string input = (i <= edges) ? edge_case_input(gen, i - 1)
+                                           : generate_input(gen, &state);
     const CaseResult r = check_case(brute, fast, input, timeout_ms);
+    if (!r.ok && r.environment_error) {
+      std::cerr << "environment error while running a program: " << r.reason << "\n";
+      std::cerr << "this is a setup problem, not a counterexample\n";
+      return 3;
+    }
     if (!r.ok) {
       std::string final_input = r.input;
       std::string shrink_note = "shrinking disabled";
       if (shrink) {
         ShrinkStats stats;
-        const std::string shrunk = shrink_input(brute, fast, r.input, timeout_ms, r.reason, &stats);
+        const std::string shrunk = shrink_input(gen.kind, brute, fast, r.input, timeout_ms,
+                                                r.fingerprint(), max_shrink_tries, &stats);
         if (shrunk.size() < r.input.size()) {
           final_input = shrunk;
           shrink_note = "shrunk from " + std::to_string(r.input.size()) + " to " +
                         std::to_string(shrunk.size()) + " bytes in " +
                         std::to_string(stats.attempts) + " tries";
+        } else if (stats.skipped) {
+          shrink_note = "not shrunk: the input does not match the " + gen.kind +
+                        " generator format";
         } else {
-          shrink_note = "already minimal (" + std::to_string(stats.attempts) + " tries)";
+          shrink_note = "no smaller case found in " + std::to_string(stats.attempts) +
+                        " tries (not a proof of minimality)";
         }
+        if (stats.hit_cap) shrink_note += " [stopped at --max-shrink-tries]";
       }
       const CaseResult final_case = check_case(brute, fast, final_input, timeout_ms);
 
@@ -175,7 +214,9 @@ int main(int argc, char** argv) {
       if (!final_input.empty() && final_input.back() != '\n') std::cout << "\n";
       std::cout << "expected (brute): " << (final_case.expected.empty() ? "<empty>" : final_case.expected) << "\n";
       std::cout << "actual (fast):    " << (final_case.actual.empty() ? "<empty>" : final_case.actual) << "\n";
-      std::cout << "time: brute " << final_case.brute_ms << "ms, fast " << final_case.fast_ms << "ms\n";
+      std::cout << "time: brute " << final_case.brute_ms << "ms wall / " << final_case.brute_cpu_ms
+                << "ms cpu, fast " << final_case.fast_ms << "ms wall / " << final_case.fast_cpu_ms
+                << "ms cpu\n";
 
       if (!save_path.empty()) {
         if (write_file(save_path, final_input)) {
@@ -194,7 +235,10 @@ int main(int argc, char** argv) {
         json += "  \"expected\": \"" + json_escape(final_case.expected) + "\",\n";
         json += "  \"actual\": \"" + json_escape(final_case.actual) + "\",\n";
         json += "  \"generator\": \"" + json_escape(gen.kind) + "\",\n";
-        json += "  \"seed\": " + std::to_string(seed) + "\n";
+        json += "  \"seed\": " + std::to_string(seed) + ",\n";
+        json += "  \"wall_ms\": " + std::to_string(final_case.fast_ms) + ",\n";
+        json += "  \"cpu_ms\": " + std::to_string(final_case.fast_cpu_ms) + ",\n";
+        json += "  \"fingerprint\": \"" + json_escape(final_case.fingerprint()) + "\"\n";
         json += "}\n";
         if (!write_file(json_path, json)) std::cerr << "could not write " << json_path << "\n";
       }

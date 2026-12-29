@@ -2,6 +2,8 @@
 
 #include <fcntl.h>
 #include <signal.h>
+#include <sys/resource.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -15,13 +17,23 @@
 namespace stresslab {
 namespace {
 
-std::string read_fd_file(const std::string& path) {
+// Reads at most `cap` bytes; `hit_limit` says whether the file was bigger.
+std::string read_fd_file(const std::string& path, std::size_t cap, bool* hit_limit) {
   std::string data;
   FILE* f = fopen(path.c_str(), "rb");
   if (!f) return data;
   char buf[8192];
   size_t n = 0;
-  while ((n = fread(buf, 1, sizeof(buf), f)) > 0) data.append(buf, n);
+  while ((n = fread(buf, 1, sizeof(buf), f)) > 0) {
+    if (data.size() < cap) {
+      const std::size_t room = cap - data.size();
+      data.append(buf, n < room ? n : room);
+    }
+    if (data.size() >= cap) {
+      if (hit_limit) *hit_limit = true;
+      break;
+    }
+  }
   fclose(f);
   return data;
 }
@@ -72,7 +84,23 @@ RunResult run_program(const ProgramSpec& spec, const std::string& input, int tim
   }
 
   if (pid == 0) {
-    // Child: stdin/stdout/stderr point at the temp files, then exec.
+    // Child: bound the resources it may take before exec.
+    struct rlimit address_space;
+    address_space.rlim_cur = static_cast<rlim_t>(kChildAddressSpaceBytes);
+    address_space.rlim_max = static_cast<rlim_t>(kChildAddressSpaceBytes);
+    setrlimit(RLIMIT_AS, &address_space);
+
+    struct rlimit cpu;
+    cpu.rlim_cur = static_cast<rlim_t>((timeout_ms + 999) / 1000 + 1);
+    cpu.rlim_max = cpu.rlim_cur;
+    setrlimit(RLIMIT_CPU, &cpu);
+
+    struct rlimit file_size;
+    file_size.rlim_cur = static_cast<rlim_t>(kMaxCapturedOutput * 4);
+    file_size.rlim_max = file_size.rlim_cur;
+    setrlimit(RLIMIT_FSIZE, &file_size);
+
+    // stdin/stdout/stderr point at the temp files, then exec.
     int in_fd = open(in_path.c_str(), O_RDONLY);
     int out_fd = open(out_path.c_str(), O_WRONLY | O_TRUNC);
     int err_fd = open(err_path.c_str(), O_WRONLY | O_TRUNC);
@@ -93,9 +121,11 @@ RunResult run_program(const ProgramSpec& spec, const std::string& input, int tim
   // Parent: wait with a deadline, then kill.
   int status = 0;
   bool done = false;
+  struct rusage usage;
+  std::memset(&usage, 0, sizeof(usage));
   const auto deadline = start + std::chrono::milliseconds(timeout_ms);
   while (true) {
-    pid_t w = waitpid(pid, &status, WNOHANG);
+    int w = wait4(pid, &status, WNOHANG, &usage);
     if (w == pid) { done = true; break; }
     if (w < 0 && errno != EINTR) break;
     if (std::chrono::steady_clock::now() >= deadline) break;
@@ -103,16 +133,20 @@ RunResult run_program(const ProgramSpec& spec, const std::string& input, int tim
   }
   if (!done) {
     kill(pid, SIGKILL);
-    waitpid(pid, &status, 0);
+    wait4(pid, &status, 0, &usage);
     res.timed_out = true;
   }
 
-  const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
-                           std::chrono::steady_clock::now() - start)
-                           .count();
-  res.elapsed_ms = static_cast<long>(elapsed);
-  res.out = read_fd_file(out_path);
-  res.err = read_fd_file(err_path);
+  const auto wall = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now() - start)
+                        .count();
+  res.wall_ms = static_cast<long>(wall);
+  res.cpu_ms = static_cast<long>(usage.ru_utime.tv_sec * 1000 + usage.ru_utime.tv_usec / 1000 +
+                                 usage.ru_stime.tv_sec * 1000 + usage.ru_stime.tv_usec / 1000);
+  bool out_capped = false, err_capped = false;
+  res.out = read_fd_file(out_path, kMaxCapturedOutput, &out_capped);
+  res.err = read_fd_file(err_path, kMaxCapturedOutput, &err_capped);
+  res.output_limit_hit = out_capped || err_capped;
   if (WIFEXITED(status)) res.exit_code = WEXITSTATUS(status);
   else if (WIFSIGNALED(status)) res.exit_code = 128 + WTERMSIG(status);
 
@@ -148,7 +182,10 @@ bool outputs_equal(const std::string& a, const std::string& b) {
   return normalize(a) == normalize(b);
 }
 
-std::string read_file(const std::string& path) { return read_fd_file(path); }
+std::string read_file(const std::string& path) {
+  bool ignored = false;
+  return read_fd_file(path, 1u << 22, &ignored);
+}
 
 bool write_file(const std::string& path, const std::string& data) {
   FILE* f = fopen(path.c_str(), "wb");
@@ -158,15 +195,50 @@ bool write_file(const std::string& path, const std::string& data) {
   return n == data.size();
 }
 
+std::string CaseResult::fingerprint() const {
+  // Reason plus a coarse shape of the answers: enough to tell "wrong answer on
+  // a negative array" from "crashed", without pretending to identify the exact bug.
+  std::string shape = reason;
+  shape += "|expected:";
+  shape += expected.empty() ? "empty" : "value";
+  shape += "|actual:";
+  shape += actual.empty() ? "empty" : "value";
+  return shape;
+}
+
 CaseResult check_case(const ProgramSpec& brute, const ProgramSpec& fast,
                       const std::string& input, int timeout_ms) {
   CaseResult r;
   r.input = input;
   const RunResult b = run_program(brute, input, timeout_ms);
   const RunResult f = run_program(fast, input, timeout_ms);
-  r.brute_ms = b.elapsed_ms;
-  r.fast_ms = f.elapsed_ms;
+  r.brute_ms = b.wall_ms;
+  r.fast_ms = f.wall_ms;
+  r.brute_cpu_ms = b.cpu_ms;
+  r.fast_cpu_ms = f.cpu_ms;
 
+  if (b.spawn_failed) {
+    r.ok = false;
+    r.environment_error = true;
+    r.reason = "could not run brute force: " + b.err;
+    return r;
+  }
+  if (f.spawn_failed) {
+    r.ok = false;
+    r.environment_error = true;
+    r.reason = "could not run the solution under test: " + f.err;
+    return r;
+  }
+  if (b.output_limit_hit) {
+    r.ok = false;
+    r.reason = "brute force wrote more than the output cap";
+    return r;
+  }
+  if (f.output_limit_hit) {
+    r.ok = false;
+    r.reason = "fast solution wrote more than the output cap";
+    return r;
+  }
   if (b.timed_out) {
     r.ok = false;
     r.reason = "brute force timed out (raise --timeout-ms)";

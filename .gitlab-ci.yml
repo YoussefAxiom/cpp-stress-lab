@@ -1,0 +1,43 @@
+# GitLab CI: build with CMake, run the unit tests, then prove the harness
+# catches a real bug end to end.
+stages:
+  - build
+  - test
+  - verify
+
+build:
+  stage: build
+  image: gcc:13
+  before_script:
+    - apt-get update -qq && apt-get install -y -qq cmake > /dev/null
+  script:
+    - cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+    - cmake --build build -j"$(nproc)"
+  artifacts:
+    paths:
+      - build/
+    expire_in: 1 hour
+
+unit-tests:
+  stage: test
+  image: gcc:13
+  needs: [build]
+  script:
+    - ctest --test-dir build --output-on-failure
+
+end-to-end:
+  stage: verify
+  image: gcc:13
+  needs: [build]
+  script:
+    - |
+      set +e
+      ./build/stresslab --brute ./build/demo_brute --fast ./build/demo_fast_buggy --iters 200 --seed 1
+      code=$?
+      set -e
+      if [ "$code" -ne 1 ]; then
+        echo "expected the buggy solution to be caught (exit 1), got $code"
+        exit 1
+      fi
+      echo "buggy solution caught as expected"
+    - ./build/stresslab --brute ./build/demo_brute --fast ./build/demo_fast --iters 200 --seed 1 --quiet

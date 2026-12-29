@@ -47,7 +47,7 @@ void test_runner_timeout() {
   ProgramSpec spec{helper("sleeper"), {}};
   const RunResult r = run_program(spec, "", 150);
   CHECK(r.timed_out);
-  CHECK(r.elapsed_ms >= 140);
+  CHECK(r.wall_ms >= 140);
 }
 
 void test_missing_binary() {
@@ -73,11 +73,94 @@ void test_check_case_pass_and_fail() {
 void test_shrink_reduces_input() {
   ProgramSpec upper{helper("echo_upper"), {}};
   ProgramSpec big{helper("fail_on_big"), {}};
-  const std::string input = "1\n2\n3\n9\n4\n5\n";
-  const std::string shrunk = shrink_input(upper, big, input, 2000, "answers differ", nullptr);
+  const std::string input = "6\n1 2 3 9 4 5\n";
+  CaseData parsed;
+  CHECK(parse_case("array", input, &parsed));
+  const CaseResult first = check_case(upper, big, input, 2000);
+  CHECK(!first.ok);
+  ShrinkStats stats;
+  const std::string shrunk =
+      shrink_input("array", upper, big, input, 2000, first.fingerprint(), 200, &stats);
   CHECK(shrunk.size() < input.size());
   const CaseResult after = check_case(upper, big, shrunk, 2000);
   CHECK(!after.ok);  // the failure survived the shrinking
+
+  // The shrunken case must still be a case the generator could have produced:
+  // a valid count on the first line and exactly that many numbers after it.
+  CaseData shrunk_case;
+  CHECK(parse_case("array", shrunk, &shrunk_case));
+  CHECK(case_is_valid(shrunk_case));
+}
+
+void test_shrinker_keeps_the_format() {
+  ProgramSpec upper{helper("echo_upper"), {}};
+  ProgramSpec big{helper("fail_on_big"), {}};
+  const std::string input = "4\n1 2 9 3\n";
+  const CaseResult first = check_case(upper, big, input, 2000);
+  const std::string shrunk =
+      shrink_input("array", upper, big, input, 2000, first.fingerprint(), 200, nullptr);
+
+  CaseData parsed;
+  CHECK(parse_case("array", shrunk, &parsed));
+  CHECK(case_is_valid(parsed));
+  CHECK(parsed.n == (int)parsed.values.size());
+  CHECK(shrunk.find("9") != std::string::npos);  // the number that breaks it survives
+}
+
+void test_shrink_budget_is_respected() {
+  ProgramSpec upper{helper("echo_upper"), {}};
+  ProgramSpec big{helper("fail_on_big"), {}};
+  const std::string input = "6\n1 2 3 9 4 5\n";
+  const CaseResult first = check_case(upper, big, input, 2000);
+  ShrinkStats stats;
+  shrink_input("array", upper, big, input, 2000, first.fingerprint(), 1, &stats);
+  CHECK(stats.attempts <= 1);
+  CHECK(stats.hit_cap);
+}
+
+void test_unparseable_input_falls_back_safely() {
+  ProgramSpec upper{helper("echo_upper"), {}};
+  ProgramSpec big{helper("fail_on_big"), {}};
+  const std::string input = "hello 9 world\n";
+  const CaseResult first = check_case(upper, big, input, 2000);
+  ShrinkStats stats;
+  const std::string out =
+      shrink_input("array", upper, big, input, 2000, first.fingerprint(), 100, &stats);
+  CHECK(stats.skipped);       // the tool says it could not parse the format
+  CHECK(!out.empty());        // and still returns something usable
+}
+
+void test_missing_program_is_an_environment_error() {
+  ProgramSpec missing{"/nonexistent/binary", {}};
+  ProgramSpec upper{helper("echo_upper"), {}};
+  const CaseResult r = check_case(missing, upper, "1\n", 2000);
+  CHECK(!r.ok);
+  CHECK(r.environment_error);
+  CHECK(r.reason.find("could not run") != std::string::npos);
+}
+
+void test_output_cap_is_reported_separately() {
+  ProgramSpec upper{helper("echo_upper"), {}};
+  ProgramSpec flood{helper("flood"), {}};
+  const CaseResult r = check_case(upper, flood, "1\n", 5000);
+  CHECK(!r.ok);
+  CHECK(!r.environment_error);
+  CHECK(r.reason.find("output cap") != std::string::npos);
+}
+
+void test_edge_cases_are_valid() {
+  GeneratorConfig cfg;
+  cfg.kind = "array";
+  cfg.max_n = 6;
+  cfg.min_val = -5;
+  cfg.max_val = 5;
+  const int count = edge_case_count(cfg);
+  CHECK(count > 0);
+  for (int i = 0; i < count; ++i) {
+    CaseData parsed;
+    CHECK(parse_case(cfg.kind, edge_case_input(cfg, i), &parsed));
+    CHECK(case_is_valid(parsed));
+  }
 }
 
 void test_split_units() {
@@ -128,6 +211,12 @@ int main() {
   test_missing_binary();
   test_check_case_pass_and_fail();
   test_shrink_reduces_input();
+  test_shrinker_keeps_the_format();
+  test_shrink_budget_is_respected();
+  test_unparseable_input_falls_back_safely();
+  test_missing_program_is_an_environment_error();
+  test_output_cap_is_reported_separately();
+  test_edge_cases_are_valid();
   test_split_units();
   test_generator_is_deterministic();
   test_generator_bounds();
