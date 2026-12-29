@@ -1,0 +1,30 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+      - name: Build
+        run: cmake --build build -j
+      - name: Unit tests
+        run: ctest --test-dir build --output-on-failure
+      - name: End-to-end demo (buggy solution must be caught)
+        run: |
+          set +e
+          ./build/stresslab --brute ./build/demo_brute --fast ./build/demo_fast_buggy --iters 200 --seed 1
+          code=$?
+          set -e
+          if [ "$code" -ne 1 ]; then
+            echo "expected exit code 1 (counterexample found), got $code"
+            exit 1
+          fi
+      - name: End-to-end demo (correct solution must pass)
+        run: ./build/stresslab --brute ./build/demo_brute --fast ./build/demo_fast --iters 200 --seed 1
