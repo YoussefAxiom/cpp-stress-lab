@@ -13,5 +13,5 @@
 | --- | --- | --- |
 | Uploaded | done | this repository |
 | Explained | done | the README explains differential testing, fingerprints, resource caps and the failure classes |
-| Practiced | done | built, run against the demo pair, and covered by the test suite |
-| Mastered | **not claimed** | would need a real counterexample found on a problem this tool did not write itself |
+| Practiced | **not recorded** | the rule is that this level needs Youssef to have solved an exercise himself; nothing stored here is evidence of that |
+| Mastered | **not recorded** | needs evidence beyond the level above, and the cell stays empty without it |
