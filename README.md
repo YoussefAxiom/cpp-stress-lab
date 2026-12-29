@@ -191,3 +191,9 @@ actual (fast):    20
 ## License
 
 MIT
+
+## Interview question
+
+**Your shrinker reports the smallest failing case it found. When is that claim false, and what does the tool say instead?**
+
+Shrinking is greedy and local: it rebuilds candidates from the parsed structure of the failing case and keeps only those that still fail with the same fingerprint. That can stop at a local minimum where no single smaller candidate fails, and it never explores combinations. So the tool says "no smaller case found", not "minimal" - and when the input does not match the generator's format it skips structural shrinking and says so rather than mangling the case.
