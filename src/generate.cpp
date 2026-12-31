@@ -261,7 +261,7 @@ std::vector<CaseData> shrink_candidates(const CaseData& data) {
     const int n = data.n, m = data.m;
     for (int keep_rows = n / 2; keep_rows >= 1; keep_rows /= 2) {
       CaseData few = data;
-      few.values.assign(data.values.begin(), data.values.begin() + keep_rows * m);
+      few.values.assign(data.values.begin(), data.values.begin() + static_cast<std::ptrdiff_t>(keep_rows) * m);
       few.n = keep_rows;
       out.push_back(few);
     }
@@ -270,15 +270,15 @@ std::vector<CaseData> shrink_candidates(const CaseData& data) {
       narrow.values.clear();
       for (int i = 0; i < n; ++i)
         for (int j = 0; j < keep_cols; ++j)
-          narrow.values.push_back(data.values[static_cast<size_t>(i * m + j)]);
+          narrow.values.push_back(data.values[static_cast<size_t>(static_cast<std::ptrdiff_t>(i) * m + j)]);
       narrow.m = keep_cols;
       out.push_back(narrow);
     }
     if (n > 1) {
       for (int i = 0; i < n; ++i) {
         CaseData without = data;
-        without.values.erase(without.values.begin() + i * m,
-                             without.values.begin() + (i + 1) * m);
+        without.values.erase(without.values.begin() + static_cast<std::ptrdiff_t>(i) * m,
+                             without.values.begin() + static_cast<std::ptrdiff_t>(i + 1) * m);
         without.n = n - 1;
         out.push_back(without);
       }
